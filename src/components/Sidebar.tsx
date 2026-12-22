@@ -99,7 +99,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
           <div className="mt-1">
             <h3 className="text-sm font-extrabold text-slate-900 font-['Outfit',sans-serif] group-hover:text-[#FF7243] transition-colors">
-              {user?.name || 'Jay Varshney'}
+              {user?.name || 'Guest'}
             </h3>
             <p className="text-[11px] text-slate-400 font-medium truncate max-w-[180px]">
               {user?.email || 'hi@taskly.io'}

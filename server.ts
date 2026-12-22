@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import express, { Request, Response } from 'express';
+import express, { Request, Response, NextFunction } from 'express';
 import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs';
@@ -210,9 +210,27 @@ async function syncUserToSupabase(
 }
 
 // Utilities
+// Passwords are stored as "scrypt$<salt>$<hash>", with a new random salt for each one.
 const hashPassword = (pw: string) => {
-  return crypto.createHash('sha256').update(pw).digest('hex');
+  const salt = crypto.randomBytes(16).toString('hex');
+  return `scrypt$${salt}$${crypto.scryptSync(pw, salt, 64).toString('hex')}`;
 };
+
+const verifyPassword = (pw: string, stored: string): boolean => {
+  const [scheme, salt, hash] = stored.split('$');
+  const isScrypt = scheme === 'scrypt' && !!salt && !!hash;
+  // Accounts created before scrypt hold a plain SHA-256 hash; login upgrades them.
+  const expected = Buffer.from(isScrypt ? hash : stored, 'hex');
+  const actual = isScrypt
+    ? crypto.scryptSync(pw, salt, 64)
+    : crypto.createHash('sha256').update(pw).digest();
+  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+};
+
+// The only admin account is the one configured in .env. No admin exists if these are unset.
+const ADMIN_EMAIL = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
+const MIN_ADMIN_PASSWORD_LENGTH = 12;
 
 const pad = (n: number) => (n < 10 ? '0' + n : '' + n);
 const toLocalISOString = (d: Date) => {
@@ -282,34 +300,39 @@ function loadDatabase() {
       console.log(`Database loaded: ${dbStore.users.length} users, ${dbStore.tasks.length} tasks, ${dbStore.auditLogs.length} audit entries`);
     }
 
-    // Ensure Admin User for admin@example.com is configured
-    let adminUser = dbStore.users.find(
-      (u) => u.email.toLowerCase() === 'admin@example.com'
-    );
-    if (!adminUser) {
-      adminUser = {
-        id: 'usr-admin-varshney',
-        name: 'Jay Varshney (Admin)',
-        email: 'admin@example.com',
-        passwordHash: hashPassword('admin123'),
-        avatarUrl: '/src/assets/images/user_avatar_1792407645930.jpg',
-        bio: 'Super Administrator & Lead Engineer',
-        role: 'ADMIN',
-        createdAt: new Date().toISOString()
-      };
-      dbStore.users.push(adminUser);
-    } else {
-      adminUser.role = 'ADMIN';
-    }
-
-    // Ensure any user with admin@example.com or admin email gets ADMIN role
+    // Only the account configured in .env is an admin; everyone else is a normal user
     dbStore.users.forEach((u) => {
-      if (u.email.toLowerCase() === 'admin@example.com' || u.email.toLowerCase().includes('admin')) {
-        u.role = 'ADMIN';
-      } else if (!u.role) {
-        u.role = 'USER';
-      }
+      u.role = 'USER';
     });
+    if (ADMIN_EMAIL && ADMIN_PASSWORD.length >= MIN_ADMIN_PASSWORD_LENGTH) {
+      let adminUser = dbStore.users.find((u) => u.email.toLowerCase() === ADMIN_EMAIL);
+      if (!adminUser) {
+        adminUser = {
+          id: 'usr-admin-' + crypto.randomBytes(6).toString('hex'),
+          name: 'Administrator',
+          email: ADMIN_EMAIL,
+          passwordHash: '',
+          avatarUrl: '/src/assets/images/user_avatar_1792407645930.jpg',
+          bio: '',
+          role: 'ADMIN',
+          createdAt: new Date().toISOString()
+        };
+        dbStore.users.push(adminUser);
+      }
+      // If someone else registered this email first, they lose access here
+      if (!verifyPassword(ADMIN_PASSWORD, adminUser.passwordHash)) {
+        const adminId = adminUser.id;
+        adminUser.passwordHash = hashPassword(ADMIN_PASSWORD);
+        Object.keys(dbStore.tokens).forEach((t) => {
+          if (dbStore.tokens[t] === adminId) delete dbStore.tokens[t];
+        });
+      }
+      adminUser.role = 'ADMIN';
+    } else if (ADMIN_EMAIL || ADMIN_PASSWORD) {
+      console.warn(
+        `Admin account disabled: set ADMIN_EMAIL and an ADMIN_PASSWORD of at least ${MIN_ADMIN_PASSWORD_LENGTH} characters in .env`
+      );
+    }
 
     // Seed initial startup audit log if none exist
     if (!dbStore.auditLogs || dbStore.auditLogs.length === 0) {
@@ -318,9 +341,9 @@ function loadDatabase() {
           id: 'log-sys-boot',
           timestamp: new Date().toISOString(),
           type: 'LOGIN',
-          userId: adminUser.id,
-          userName: adminUser.name,
-          userEmail: adminUser.email,
+          userId: 'system',
+          userName: 'System',
+          userEmail: 'system',
           ip: '127.0.0.1 (System)',
           details: 'Backend persistent database online and Admin Console active.',
           status: 'SUCCESS'
@@ -401,18 +424,32 @@ function getAuthUser(req: Request): User | null {
   return dbStore.users.find((u) => u.id === userId) || null;
 }
 
+function requireAdmin(req: Request, res: Response, next: NextFunction) {
+  const user = getAuthUser(req);
+  if (!user) {
+    return res.status(401).json({ success: false, error: 'Not authenticated' });
+  }
+  if (user.role !== 'ADMIN') {
+    return res.status(403).json({ success: false, error: 'Admin access required' });
+  }
+  next();
+}
+
 async function startServer() {
   const app = express();
   const PORT = Number(process.env.PORT) || 3000;
   app.use(express.json({ limit: '15mb' }));
   app.use(express.urlencoded({ extended: true, limit: '15mb' }));
 
+  // Every /api/admin route requires a signed-in admin
+  app.use('/api/admin', requireAdmin);
+
   // --- AUTH ENDPOINTS ---
 
   // POST /api/auth/register
   app.post('/api/auth/register', async (req: Request, res: Response) => {
     const { name, email, password } = req.body;
-    if (!email || !password || !name) {
+    if (typeof email !== 'string' || typeof password !== 'string' || typeof name !== 'string' || !email || !password || !name) {
       return res.status(400).json({ success: false, error: 'Name, email, and password are required' });
     }
 
@@ -422,10 +459,12 @@ async function startServer() {
       return res.status(409).json({ success: false, error: 'An account with this email already exists' });
     }
 
-    const role: UserRole =
-      cleanEmail === 'admin@example.com' || cleanEmail.includes('admin')
-        ? 'ADMIN'
-        : 'USER';
+    if (cleanEmail === ADMIN_EMAIL) {
+      return res.status(403).json({ success: false, error: 'This email cannot be registered' });
+    }
+
+    // Sign-ups are never admins
+    const role: UserRole = 'USER';
 
     const user: User = {
       id: 'usr-' + Date.now() + '-' + Math.random().toString(36).substr(2, 5),
@@ -449,7 +488,7 @@ async function startServer() {
     logAuditEvent(
       'REGISTER',
       user,
-      `New user registered account & synced to Supabase (${role === 'ADMIN' ? 'Admin Role' : 'Standard Role'})`,
+      `New user registered account & synced to Supabase (Standard Role)`,
       'SUCCESS',
       req
     );
@@ -461,22 +500,22 @@ async function startServer() {
   // POST /api/auth/login
   app.post('/api/auth/login', async (req: Request, res: Response) => {
     const { email, password } = req.body;
-    if (!email || !password) {
+    if (typeof email !== 'string' || typeof password !== 'string' || !email || !password) {
       return res.status(400).json({ success: false, error: 'Email and password are required' });
     }
 
     const cleanEmail = email.trim().toLowerCase();
     const user = dbStore.users.find(
-      (u) => u.email.toLowerCase() === cleanEmail && u.passwordHash === hashPassword(password)
+      (u) => u.email.toLowerCase() === cleanEmail
     );
 
-    if (!user) {
+    if (!user || !verifyPassword(password, user.passwordHash)) {
       return res.status(401).json({ success: false, error: 'Invalid email or password' });
     }
 
-    // Ensure role assignment
-    if (user.email.toLowerCase() === 'admin@example.com' || user.email.toLowerCase().includes('admin')) {
-      user.role = 'ADMIN';
+    // Upgrade old SHA-256 hashes now that the password is known
+    if (!user.passwordHash.startsWith('scrypt$')) {
+      user.passwordHash = hashPassword(password);
     }
 
     const token = 'tok_' + crypto.randomBytes(24).toString('hex');
@@ -506,7 +545,7 @@ async function startServer() {
         id: 'usr-guest-' + Date.now(),
         name: 'Guest Explorer',
         email: 'guest@taskpulse.io',
-        passwordHash: hashPassword('guest123'),
+        passwordHash: hashPassword(crypto.randomBytes(24).toString('hex')),
         avatarUrl: '/src/assets/images/user_avatar_1792407645930.jpg',
         bio: 'Exploring Taskly workspace.',
         role: 'USER',
@@ -522,35 +561,6 @@ async function startServer() {
     logAuditEvent('LOGIN', guest, 'Guest explorer demo session initiated', 'INFO', req);
 
     const { passwordHash: _, ...safeUser } = guest;
-    res.json({ success: true, token, user: safeUser });
-  });
-
-  // POST /api/auth/admin-quick-login (1-click access for admin@example.com)
-  app.post('/api/auth/admin-quick-login', (req: Request, res: Response) => {
-    let admin = dbStore.users.find((u) => u.email.toLowerCase() === 'admin@example.com');
-    if (!admin) {
-      admin = {
-        id: 'usr-admin-varshney',
-        name: 'Jay Varshney (Admin)',
-        email: 'admin@example.com',
-        passwordHash: hashPassword('admin123'),
-        avatarUrl: '/src/assets/images/user_avatar_1792407645930.jpg',
-        bio: 'Super Administrator & Lead Engineer',
-        role: 'ADMIN',
-        createdAt: new Date().toISOString()
-      };
-      dbStore.users.push(admin);
-    } else {
-      admin.role = 'ADMIN';
-    }
-
-    const token = 'tok_' + crypto.randomBytes(24).toString('hex');
-    dbStore.tokens[token] = admin.id;
-    saveDatabase();
-
-    logAuditEvent('LOGIN', admin, 'Admin signed in with Super Administrator privileges', 'SUCCESS', req);
-
-    const { passwordHash: _, ...safeUser } = admin;
     res.json({ success: true, token, user: safeUser });
   });
 
@@ -1140,7 +1150,7 @@ async function startServer() {
         type: 'LOGOUT',
         userId: user ? user.id : 'admin',
         userName: user ? user.name : 'Administrator',
-        userEmail: user ? user.email : 'admin@example.com',
+        userEmail: user ? user.email : 'admin',
         ip: getClientIp(req),
         details: 'Audit logs cleared by administrator',
         status: 'WARN'
@@ -1225,7 +1235,11 @@ async function startServer() {
   // In development, mount Vite middleware
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        // Keep user data and secrets from being served as static files
+        fs: { deny: ['.env', '.env.*', '*.{crt,pem}', '**/.git/**', '**/data/**', '**/server.ts'] },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
