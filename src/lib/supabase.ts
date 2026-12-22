@@ -126,14 +126,10 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
   timestamp TIMESTAMPTZ DEFAULT NOW()
 );
 
--- Enable Row Level Security (RLS) & Policies
+-- Enable Row Level Security (RLS). There are no policies on purpose: the public key
+-- must not be able to read or change these tables.
 ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.tasks ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.habits ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.audit_logs ENABLE ROW LEVEL SECURITY;
-
-CREATE POLICY "Allow all operations for users" ON public.users FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY "Allow all operations for tasks" ON public.tasks FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY "Allow all operations for habits" ON public.habits FOR ALL USING (true) WITH CHECK (true);
-CREATE POLICY "Allow all operations for audit_logs" ON public.audit_logs FOR ALL USING (true) WITH CHECK (true);
 `;
