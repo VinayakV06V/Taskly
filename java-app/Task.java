@@ -56,6 +56,13 @@ public class Task implements Comparable<Task> {
     }
 
     /**
+     * Recurring Task Constructor: Defaults to a randomly generated UUID with a given recurrence rule.
+     */
+    public Task(String title, String description, Priority priority, String category, LocalDateTime deadline, RecurrenceRule recurrence) {
+        this(UUID.randomUUID().toString(), title, description, priority, category, deadline, recurrence);
+    }
+
+    /**
      * Full Constructor: Initializes all core properties with safe fallbacks.
      */
     public Task(String id, String title, String description, Priority priority, String category, LocalDateTime deadline, RecurrenceRule recurrence) {
